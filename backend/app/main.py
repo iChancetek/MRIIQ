@@ -2,14 +2,17 @@
 FastAPI application — REST API for the MRI Prior Authorization system.
 All OpenAI API calls happen server-side. The frontend never receives OPENAI_API_KEY.
 """
+import time
 import uuid
 import base64
 from pathlib import Path
-from fastapi import FastAPI, HTTPException, UploadFile, File
+from typing import Any, Dict
+from fastapi import FastAPI, HTTPException, UploadFile, File, Body
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 
+from backend.app.config import OPENAI_MODEL
 from backend.app.models.extraction import (
     AuthRequest, ReviewRequest, AuthResponse, FinalOutcomeResponse,
     RagRequest, RagResponse,
@@ -18,6 +21,11 @@ from backend.app.graph.workflow import workflow_graph, rag_graph
 from backend.app.agents.tts import speak_recommendation, speak_text
 from backend.app.agents.stt import transcribe_audio
 from backend.app.agents.rag import query_clinical_rag
+from backend.app.agents.wyres_telemetry import (
+    create_trace_id,
+    emit_wyres_trace,
+    wyres_trace_context,
+)
 
 app = FastAPI(
     title="MRI Prior Authorization API",
@@ -60,7 +68,9 @@ def authorize(req: AuthRequest):
     Phase 1: Run the workflow up to the human-review interrupt.
     Returns the extracted facts and proposed recommendation for review.
     """
+    start_ts = time.time()
     thread_id = str(uuid.uuid4())
+    trace_id = create_trace_id()
     config = {"configurable": {"thread_id": thread_id}}
 
     initial_state = {
@@ -68,20 +78,70 @@ def authorize(req: AuthRequest):
         "clinical_note": req.clinical_note,
     }
 
-    # Run up to interrupt_before=["human_review"]
-    snapshot = workflow_graph.invoke(initial_state, config)
+    try:
+        with wyres_trace_context(trace_id=trace_id, parent_run_id=trace_id):
+            # Run up to interrupt_before=["apply_review"]
+            snapshot = workflow_graph.invoke(initial_state, config)
 
-    state = snapshot if isinstance(snapshot, dict) else snapshot.__dict__
+        state = snapshot if isinstance(snapshot, dict) else snapshot.__dict__
 
-    return AuthResponse(
-        thread_id=thread_id,
-        patient=state.get("patient", {}),
-        pain_weeks=state.get("pain_weeks"),
-        physio_weeks=state.get("physio_weeks"),
-        recommendation=state.get("recommendation", ""),
-        denial_reasons=state.get("denial_reasons", []),
-        error=state.get("error", ""),
-    )
+        emit_wyres_trace(
+            run_id=trace_id,
+            trace_id=trace_id,
+            parent_run_id=None,
+            name="mriiq:langgraph.prior_auth_workflow",
+            run_type="agent",
+            provider="openai",
+            model=OPENAI_MODEL,
+            feature="prior-auth-langgraph-agent",
+            category="agentic_agent",
+            openinference_kind="AGENT",
+            start_time=start_ts,
+            end_time=time.time(),
+            input_data={
+                "patient_id": req.patient_id,
+                "note_length": len(req.clinical_note or ""),
+            },
+            output_data={
+                "thread_id": thread_id,
+                "recommendation": state.get("recommendation", ""),
+                "pain_weeks": state.get("pain_weeks"),
+                "physio_weeks": state.get("physio_weeks"),
+                "denial_count": len(state.get("denial_reasons", [])),
+            },
+            tags=["langgraph", "prior_auth", "agentic_agent", "orchestrator"],
+            metadata={"thread_id": thread_id},
+        )
+
+        return AuthResponse(
+            thread_id=thread_id,
+            patient=state.get("patient", {}),
+            pain_weeks=state.get("pain_weeks"),
+            physio_weeks=state.get("physio_weeks"),
+            recommendation=state.get("recommendation", ""),
+            denial_reasons=state.get("denial_reasons", []),
+            error=state.get("error", ""),
+        )
+    except Exception as exc:
+        emit_wyres_trace(
+            run_id=trace_id,
+            trace_id=trace_id,
+            parent_run_id=None,
+            name="mriiq:langgraph.prior_auth_workflow",
+            run_type="agent",
+            provider="openai",
+            model=OPENAI_MODEL,
+            feature="prior-auth-langgraph-agent",
+            category="agentic_agent",
+            openinference_kind="AGENT",
+            start_time=start_ts,
+            end_time=time.time(),
+            status="error",
+            error=str(exc),
+            input_data={"patient_id": req.patient_id},
+            tags=["langgraph", "prior_auth", "agentic_agent", "error"],
+        )
+        raise
 
 
 @app.post("/api/review", response_model=FinalOutcomeResponse)
@@ -90,6 +150,7 @@ def review(req: ReviewRequest):
     Phase 2: Resume the interrupted workflow with the human reviewer's decision.
     Returns the final outcome string.
     """
+    start_ts = time.time()
     config = {"configurable": {"thread_id": req.thread_id}}
 
     resume_decision = "yes" if req.decision.lower() in ("yes", "y", "approve") else "no"
@@ -99,6 +160,25 @@ def review(req: ReviewRequest):
     result = workflow_graph.invoke(None, config)
     state = result if isinstance(result, dict) else result.__dict__
     final = state.get("final_outcome", "Unknown outcome")
+
+    emit_wyres_trace(
+        name="mriiq:hitl-review.submit",
+        run_type="chain",
+        provider="mriiq-hitl",
+        model="human-in-the-loop",
+        feature="hitl-reviewer-checkpoint",
+        category="hitl",
+        openinference_kind="CHAIN",
+        start_time=start_ts,
+        end_time=time.time(),
+        input_data={
+            "patient_id": req.patient_id,
+            "thread_id": req.thread_id,
+            "decision": resume_decision,
+        },
+        output_data={"final_outcome": final},
+        tags=["langgraph", "hitl", "human_review", "prior_auth"],
+    )
 
     return FinalOutcomeResponse(final_outcome=final)
 
@@ -192,6 +272,58 @@ def delete_memories_endpoint(patient_id: str = "P001"):
             "audit_logged": True,
         },
     )
+
+
+@app.post("/api/telemetry")
+def telemetry_relay(payload: Dict[str, Any] = Body(default={})):
+    """
+    Server-side relay for client-side AI fallback metrics (e.g., Web Speech TTS/STT).
+    Keeps WYRES_API_KEY strictly server-side with HIPAA PHI redaction.
+    """
+    allowed = {
+        "web-speech-tts-fallback": {
+            "name": "mriiq:voice-briefing.web_speech_tts",
+            "run_type": "tool",
+            "provider": "browser-web-speech",
+            "model": "speechSynthesis",
+            "feature": "clinical-voice-briefing-tts",
+            "category": "voice_tts",
+            "tags": ["ai_assistant", "voice_tts", "web_speech_fallback"],
+        },
+        "web-speech-stt-fallback": {
+            "name": "mriiq:ai-scribe.web_speech_stt",
+            "run_type": "tool",
+            "provider": "browser-web-speech",
+            "model": "SpeechRecognition",
+            "feature": "clinical-ai-scribe-stt",
+            "category": "voice_stt",
+            "tags": ["ai_assistant", "voice_stt", "web_speech_fallback"],
+        },
+    }
+    spec = allowed.get(str(payload.get("event", "")))
+    if not spec:
+        raise HTTPException(status_code=400, detail="Unsupported telemetry event")
+
+    end_ts = time.time()
+    latency_ms = payload.get("latencyMs", 0)
+    dur_s = min(float(latency_ms) / 1000.0, 300.0) if isinstance(latency_ms, (int, float)) and latency_ms >= 0 else 0.0
+    run_id, _ = emit_wyres_trace(
+        name=spec["name"],
+        run_type=spec["run_type"],
+        provider=spec["provider"],
+        model=spec["model"],
+        feature=spec["feature"],
+        category=spec["category"],
+        start_time=end_ts - dur_s,
+        end_time=end_ts,
+        status="error" if payload.get("status") == "error" else "success",
+        error=payload.get("error") if isinstance(payload.get("error"), str) else None,
+        input_data=payload.get("input") if isinstance(payload.get("input"), dict) else {},
+        output_data=payload.get("output") if isinstance(payload.get("output"), dict) else {},
+        tags=spec["tags"],
+        metadata={"source": "browser-client"},
+    )
+    return {"status": "accepted", "id": run_id}
 
 
 if __name__ == "__main__":

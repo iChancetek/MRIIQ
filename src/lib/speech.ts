@@ -132,6 +132,16 @@ function speakViaWebSpeech(
     }
 
     utterance.onend = () => {
+      void fetch("/api/telemetry", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          event: "web-speech-tts-fallback",
+          status: "success",
+          input: { character_count: text.length },
+          output: { engine: "window.speechSynthesis" },
+        }),
+      }).catch(() => {});
       onEnd();
     };
 

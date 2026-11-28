@@ -2,7 +2,9 @@
 Deterministic Decision Agent — applies the rule engine to extracted facts.
 Never calls an LLM for the authorization decision.
 """
+import time
 from typing import Optional
+from backend.app.agents.wyres_telemetry import emit_wyres_trace
 
 
 def make_decision(
@@ -17,6 +19,7 @@ def make_decision(
     recommendation: "APPROVE" or "DENY"
     denial_reasons: list of human-readable reasons for denial (empty if APPROVE).
     """
+    start_ts = time.time()
     denial_reasons: list[str] = []
 
     if not plan_active:
@@ -46,6 +49,28 @@ def make_decision(
             f"{min_physio_weeks}-week minimum."
         )
 
-    if denial_reasons:
-        return "DENY", denial_reasons
-    return "APPROVE", []
+    recommendation = "DENY" if denial_reasons else "APPROVE"
+    emit_wyres_trace(
+        name="mriiq:decision-engine.evaluate",
+        run_type="tool",
+        provider="mriiq-decision",
+        model="deterministic-rule-engine",
+        feature="prior-auth-rule-engine",
+        category="tool",
+        openinference_kind="TOOL",
+        start_time=start_ts,
+        end_time=time.time(),
+        input_data={
+            "plan_active": plan_active,
+            "pain_weeks": pain_weeks,
+            "physio_weeks": physio_weeks,
+            "min_pain_weeks": min_pain_weeks,
+            "min_physio_weeks": min_physio_weeks,
+        },
+        output_data={
+            "recommendation": recommendation,
+            "denial_reasons": denial_reasons,
+        },
+        tags=["prior_auth", "decision_engine", "deterministic"],
+    )
+    return recommendation, denial_reasons

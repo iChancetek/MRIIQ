@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { createTraceId, recordWyresTrace } from "@/lib/wyres";
 
 // Synthetic patient records
 const PATIENTS: Record<string, { patient_id: string; name: string; plan_active: boolean }> = {
@@ -44,6 +45,8 @@ function fallbackExtract(note: string): { pain_weeks: number | null; physio_week
 }
 
 export async function POST(req: Request) {
+  const traceId = createTraceId();
+  const rootStartMs = Date.now();
   try {
     const { patient_id, clinical_note } = await req.json();
 
@@ -59,6 +62,13 @@ export async function POST(req: Request) {
 
     const apiKey = process.env.OPENAI_API_KEY;
     const model = process.env.OPENAI_MODEL || "gpt-5.6-terra";
+
+    let usedOpenAI = false;
+    let promptTokens = 0;
+    let completionTokens = 0;
+    let totalTokens = 0;
+    let llmError: string | null = null;
+    const llmStartMs = Date.now();
 
     if (apiKey) {
       try {
@@ -80,6 +90,10 @@ export async function POST(req: Request) {
 
         if (aiRes.ok) {
           const aiData = await aiRes.json();
+          usedOpenAI = true;
+          promptTokens = aiData.usage?.prompt_tokens ?? 0;
+          completionTokens = aiData.usage?.completion_tokens ?? 0;
+          totalTokens = aiData.usage?.total_tokens ?? promptTokens + completionTokens;
           const content = aiData.choices?.[0]?.message?.content?.trim();
           if (content) {
             const parsed = JSON.parse(content);
@@ -87,11 +101,13 @@ export async function POST(req: Request) {
             physio_weeks = parsed.physio_weeks ?? null;
           }
         } else {
+          llmError = `OpenAI HTTP ${aiRes.status}`;
           const fallback = fallbackExtract(clinical_note || "");
           pain_weeks = fallback.pain_weeks;
           physio_weeks = fallback.physio_weeks;
         }
-      } catch {
+      } catch (err: unknown) {
+        llmError = err instanceof Error ? err.message : "OpenAI extraction error";
         const fallback = fallbackExtract(clinical_note || "");
         pain_weeks = fallback.pain_weeks;
         physio_weeks = fallback.physio_weeks;
@@ -102,7 +118,29 @@ export async function POST(req: Request) {
       physio_weeks = fallback.physio_weeks;
     }
 
+    const llmEndMs = Date.now();
+    recordWyresTrace({
+      traceId,
+      parentRunId: traceId,
+      name: "mriiq:clinical-reader.chat.completions",
+      runType: "llm",
+      provider: usedOpenAI ? "openai" : "mriiq-fallback-parser",
+      model: usedOpenAI ? model : "deterministic-regex-extractor",
+      feature: "clinical-reader-agent",
+      category: "agentic_agent",
+      openInferenceKind: "LLM",
+      startTimeMs: llmStartMs,
+      endTimeMs: llmEndMs,
+      status: llmError && !usedOpenAI ? "error" : "success",
+      error: llmError,
+      usage: { promptTokens, completionTokens, totalTokens },
+      input: { patient_id: normalizedId, clinical_note: clinical_note || "" },
+      output: { pain_weeks, physio_weeks, used_openai: usedOpenAI },
+      tags: ["prior_auth", "clinical_reader", "extraction", "ai_agent"],
+    });
+
     // Deterministic Rule Engine
+    const ruleStartMs = Date.now();
     const min_pain = 6;
     const min_physio = 6;
     const denial_reasons: string[] = [];
@@ -132,7 +170,58 @@ export async function POST(req: Request) {
     }
 
     const recommendation = denial_reasons.length > 0 ? "DENY" : "APPROVE";
+    const ruleEndMs = Date.now();
     const thread_id = `auth-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+
+    recordWyresTrace({
+      traceId,
+      parentRunId: traceId,
+      name: "mriiq:decision-engine.evaluate",
+      runType: "tool",
+      provider: "mriiq-decision",
+      model: "deterministic-rule-engine",
+      feature: "prior-auth-rule-engine",
+      category: "tool",
+      openInferenceKind: "TOOL",
+      startTimeMs: ruleStartMs,
+      endTimeMs: ruleEndMs,
+      input: {
+        patient_id: normalizedId,
+        plan_active: patient.plan_active,
+        pain_weeks,
+        physio_weeks,
+        min_pain,
+        min_physio,
+      },
+      output: { recommendation, denial_reasons },
+      tags: ["prior_auth", "decision_engine", "deterministic"],
+    });
+
+    recordWyresTrace({
+      id: traceId,
+      traceId,
+      parentRunId: null,
+      name: "mriiq:prior-auth.orchestrator",
+      runType: "agent",
+      provider: usedOpenAI ? "openai" : "mriiq-agent",
+      model: usedOpenAI ? model : "deterministic-regex-extractor",
+      feature: "prior-auth-agent",
+      category: "agentic_agent",
+      openInferenceKind: "AGENT",
+      startTimeMs: rootStartMs,
+      endTimeMs: Date.now(),
+      usage: { promptTokens, completionTokens, totalTokens },
+      input: { patient_id: normalizedId, note_length: (clinical_note || "").length },
+      output: {
+        thread_id,
+        recommendation,
+        pain_weeks,
+        physio_weeks,
+        denial_count: denial_reasons.length,
+      },
+      tags: ["prior_auth", "agentic_agent", "orchestrator", "mriiq"],
+      metadata: { thread_id, used_openai: usedOpenAI },
+    });
 
     return NextResponse.json({
       thread_id,
@@ -145,6 +234,23 @@ export async function POST(req: Request) {
     });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "Internal Server Error";
+    recordWyresTrace({
+      id: traceId,
+      traceId,
+      parentRunId: null,
+      name: "mriiq:prior-auth.orchestrator",
+      runType: "agent",
+      provider: "mriiq-agent",
+      model: process.env.OPENAI_MODEL || "gpt-5.6-terra",
+      feature: "prior-auth-agent",
+      category: "agentic_agent",
+      openInferenceKind: "AGENT",
+      startTimeMs: rootStartMs,
+      endTimeMs: Date.now(),
+      status: "error",
+      error: message,
+      tags: ["prior_auth", "agentic_agent", "error"],
+    });
     return NextResponse.json(
       { error: message, recommendation: "DENY", denial_reasons: [message] },
       { status: 500 }

@@ -231,7 +231,18 @@ export class ClinicalScribe {
           // Fallback: If Whisper server is 503 or failed, use browser SpeechRecognition transcript
           if (this.browserTranscript && this.browserTranscript.trim().length > 0) {
             console.info("[AI Scribe] Successfully transcribed speech using browser Web Speech API fallback.");
-            return resolve(this.browserTranscript.trim());
+            const fallbackTranscript = this.browserTranscript.trim();
+            void fetch("/api/telemetry", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                event: "web-speech-stt-fallback",
+                status: "success",
+                input: { audio_bytes: audioBlob.size },
+                output: { transcript_length: fallbackTranscript.length, engine: "SpeechRecognition" },
+              }),
+            }).catch(() => {});
+            return resolve(fallbackTranscript);
           }
 
           // If both Whisper server and browser transcript produced nothing

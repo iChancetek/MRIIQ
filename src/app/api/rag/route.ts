@@ -9,6 +9,7 @@ import {
 import { maskPhi, detokenizePhi } from "@/lib/phiVault";
 import { validateRagQuery } from "@/lib/guardrail";
 import { logAuditEvent } from "@/lib/auditLogger";
+import { createTraceId, recordWyresTrace } from "@/lib/wyres";
 
 // Default persistent clinical memory bank per patient
 const DEFAULT_LONG_TERM_MEMORIES: Record<string, string[]> = {
@@ -137,6 +138,8 @@ function getFallbackAnswer(
 }
 
 export async function POST(req: Request) {
+  const traceId = createTraceId();
+  const rootStartMs = Date.now();
   try {
     const body = await req.json();
     const question = (body.question || "").trim();
@@ -158,6 +161,24 @@ export async function POST(req: Request) {
         patientId: "UNKNOWN",
         guardrailStatus: "blocked",
         violationReason: "No patient ID provided or detected",
+      });
+
+      recordWyresTrace({
+        id: traceId,
+        traceId,
+        parentRunId: null,
+        name: "mriiq:clinical-copilot.rag_assistant",
+        runType: "agent",
+        provider: "mriiq-guardrail",
+        model: "guardrail-gatekeeper",
+        feature: "clinical-rag-copilot",
+        category: "copilot",
+        openInferenceKind: "AGENT",
+        startTimeMs: rootStartMs,
+        endTimeMs: Date.now(),
+        input: { question, short_term_turns: shortTermHistory.length },
+        output: { cited_section: "Assistant Guidance", guardrail_status: "passed" },
+        tags: ["copilot", "ai_assistant", "rag", "guardrail"],
       });
 
       return NextResponse.json({
@@ -184,13 +205,59 @@ export async function POST(req: Request) {
     const patientId = normalizePatientId(rawPatientId);
 
     // ── GUARDRAIL VALIDATION (Strict 3-patient scope, anti-injection, and domain boundary) ──
+    const guardrailStartMs = Date.now();
     const guardrailCheck = validateRagQuery(patientId, question);
+    const guardrailEndMs = Date.now();
+
+    recordWyresTrace({
+      traceId,
+      parentRunId: traceId,
+      name: "mriiq:security-guardrail.validate",
+      runType: "tool",
+      provider: "mriiq-guardrail",
+      model: "security-guardrail",
+      feature: "clinical-scope-guardrail",
+      category: "guardrail",
+      openInferenceKind: "GUARDRAIL",
+      startTimeMs: guardrailStartMs,
+      endTimeMs: guardrailEndMs,
+      input: { patient_id: patientId, question },
+      output: {
+        allowed: guardrailCheck.isAllowed,
+        violation_type: guardrailCheck.violationType ?? null,
+        policy_citation: guardrailCheck.policyCitation ?? null,
+      },
+      tags: ["guardrail", "security", guardrailCheck.isAllowed ? "passed" : "blocked"],
+    });
+
     if (!guardrailCheck.isAllowed) {
       logAuditEvent({
         eventType: "GUARDRAIL_BLOCK",
         patientId: patientId,
         guardrailStatus: "blocked",
         violationReason: guardrailCheck.reason,
+      });
+
+      recordWyresTrace({
+        id: traceId,
+        traceId,
+        parentRunId: null,
+        name: "mriiq:clinical-copilot.rag_assistant",
+        runType: "agent",
+        provider: "mriiq-guardrail",
+        model: "security-guardrail",
+        feature: "clinical-rag-copilot",
+        category: "guardrail",
+        openInferenceKind: "AGENT",
+        startTimeMs: rootStartMs,
+        endTimeMs: Date.now(),
+        input: { patient_id: patientId, question },
+        output: {
+          guardrail_status: "blocked",
+          violation_reason: guardrailCheck.reason,
+          policy_citation: guardrailCheck.policyCitation,
+        },
+        tags: ["copilot", "ai_assistant", "rag", "guardrail", "blocked"],
       });
 
       return NextResponse.json({
@@ -222,6 +289,24 @@ export async function POST(req: Request) {
         violationReason: `Patient ${patientId} not found in authorized clinical records`,
       });
 
+      recordWyresTrace({
+        id: traceId,
+        traceId,
+        parentRunId: null,
+        name: "mriiq:clinical-copilot.rag_assistant",
+        runType: "agent",
+        provider: "mriiq-guardrail",
+        model: "guardrail-gatekeeper",
+        feature: "clinical-rag-copilot",
+        category: "copilot",
+        openInferenceKind: "AGENT",
+        startTimeMs: rootStartMs,
+        endTimeMs: Date.now(),
+        input: { patient_id: patientId, question },
+        output: { cited_section: "Assistant Guidance", patient_found: false },
+        tags: ["copilot", "ai_assistant", "rag"],
+      });
+
       return NextResponse.json({
         patient_id: "",
         patient_name: "",
@@ -237,8 +322,34 @@ export async function POST(req: Request) {
     }
 
     // Combine default long-term memories with custom client memories
+    const retrievalStartMs = Date.now();
     const initialMemories = DEFAULT_LONG_TERM_MEMORIES[patient.id] || [];
     const longTermMemories = Array.from(new Set([...initialMemories, ...customMemories]));
+    const retrievalEndMs = Date.now();
+
+    recordWyresTrace({
+      traceId,
+      parentRunId: traceId,
+      name: "mriiq:soap-rag.retrieve",
+      runType: "retriever",
+      provider: "mriiq-rag",
+      model: "soap-dual-memory-retriever",
+      feature: "clinical-soap-rag",
+      category: "rag",
+      openInferenceKind: "RETRIEVER",
+      startTimeMs: retrievalStartMs,
+      endTimeMs: retrievalEndMs,
+      input: {
+        patient_id: patient.id,
+        question,
+        short_term_turns: shortTermHistory.length,
+      },
+      output: {
+        long_term_memories_recalled: longTermMemories.length,
+        soap_sections_loaded: 4,
+      },
+      tags: ["rag", "retriever", "dual_memory", "soap"],
+    });
 
     // When someone asks to display the SOAP Notes for a particular patient, return the entire SOAP Note
     if (isFullSoapQuery(question)) {
@@ -248,6 +359,27 @@ export async function POST(req: Request) {
         patientId: patient.id,
         guardrailStatus: "passed",
         tokensMaskedCount: 0,
+      });
+
+      recordWyresTrace({
+        id: traceId,
+        traceId,
+        parentRunId: null,
+        name: "mriiq:clinical-copilot.rag_assistant",
+        runType: "agent",
+        provider: "mriiq-rag",
+        model: "clinical-soap-full-record",
+        feature: "clinical-rag-copilot",
+        category: "copilot",
+        openInferenceKind: "AGENT",
+        startTimeMs: rootStartMs,
+        endTimeMs: Date.now(),
+        input: { patient_id: patient.id, question },
+        output: {
+          cited_section: "Entire SOAP Note",
+          recalled_memories: longTermMemories.length,
+        },
+        tags: ["copilot", "ai_assistant", "rag", "full_soap"],
       });
 
       return NextResponse.json({
@@ -325,8 +457,9 @@ ${longTermMemories.map((m) => `- ${m}`).join("\n")}
     const apiKey = process.env.OPENAI_API_KEY;
 
     if (apiKey) {
+      const llmStartMs = Date.now();
+      const model = process.env.OPENAI_MODEL || "gpt-5.6-terra";
       try {
-        const model = process.env.OPENAI_MODEL || "gpt-5.6-terra";
         const systemPrompt = `You are an expert clinical documentation and prior authorization auditor answering questions about a patient's Physician Clinical Documentation in SOAP Notes format.
 All Protected Health Information has been de-identified according to HIPAA Safe Harbor standards.
 
@@ -380,7 +513,11 @@ INSTRUCTIONS:
 
         if (response.ok) {
           const completion = await response.json();
+          const llmEndMs = Date.now();
           const rawAnswerText = completion.choices?.[0]?.message?.content || "";
+          const promptTokens = completion.usage?.prompt_tokens ?? 0;
+          const completionTokens = completion.usage?.completion_tokens ?? 0;
+          const totalTokens = completion.usage?.total_tokens ?? promptTokens + completionTokens;
 
           // ── EGRESS DETOKENIZATION (Restore context for authorized clinician session) ──
           const answerText = detokenizePhi(rawAnswerText, combinedTokenMap);
@@ -398,6 +535,61 @@ INSTRUCTIONS:
             patientId: patient.id,
             guardrailStatus: "passed",
             tokensMaskedCount: totalTokensMasked,
+          });
+
+          recordWyresTrace({
+            traceId,
+            parentRunId: traceId,
+            name: "mriiq:clinical-copilot.chat.completions",
+            runType: "llm",
+            provider: "openai",
+            model,
+            feature: "clinical-rag-copilot",
+            category: "copilot",
+            openInferenceKind: "LLM",
+            startTimeMs: llmStartMs,
+            endTimeMs: llmEndMs,
+            usage: { promptTokens, completionTokens, totalTokens },
+            input: {
+              patient_id: patient.id,
+              question: questionMaskResult.maskedText,
+              short_term_turns: shortTermHistory.length,
+            },
+            output: {
+              cited_section: cited,
+              content: rawAnswerText.slice(0, 1200),
+              phi_tokens_masked: totalTokensMasked,
+            },
+            tags: ["copilot", "ai_assistant", "rag", "openai", "hipaa_safe_harbor"],
+            metadata: { phi_tokens_masked: totalTokensMasked },
+          });
+
+          recordWyresTrace({
+            id: traceId,
+            traceId,
+            parentRunId: null,
+            name: "mriiq:clinical-copilot.rag_assistant",
+            runType: "agent",
+            provider: "openai",
+            model,
+            feature: "clinical-rag-copilot",
+            category: "copilot",
+            openInferenceKind: "AGENT",
+            startTimeMs: rootStartMs,
+            endTimeMs: Date.now(),
+            usage: { promptTokens, completionTokens, totalTokens },
+            input: {
+              patient_id: patient.id,
+              question: questionMaskResult.maskedText,
+            },
+            output: {
+              cited_section: cited,
+              recalled_memories: longTermMemories.length,
+              guardrail_status: "passed",
+              phi_masked: true,
+            },
+            tags: ["copilot", "ai_assistant", "agentic_agent", "rag", "openai"],
+            metadata: { phi_tokens_masked: totalTokensMasked },
           });
 
           return NextResponse.json({
@@ -418,9 +610,43 @@ INSTRUCTIONS:
               audit_logged: true,
             },
           });
+        } else {
+          recordWyresTrace({
+            traceId,
+            parentRunId: traceId,
+            name: "mriiq:clinical-copilot.chat.completions",
+            runType: "llm",
+            provider: "openai",
+            model,
+            feature: "clinical-rag-copilot",
+            category: "copilot",
+            openInferenceKind: "LLM",
+            startTimeMs: llmStartMs,
+            endTimeMs: Date.now(),
+            status: "error",
+            error: `OpenAI HTTP ${response.status}`,
+            input: { patient_id: patient.id, question: questionMaskResult.maskedText },
+            tags: ["copilot", "ai_assistant", "rag", "openai", "fallback_triggered"],
+          });
         }
-      } catch {
-        // Fall back gracefully
+      } catch (llmErr: unknown) {
+        recordWyresTrace({
+          traceId,
+          parentRunId: traceId,
+          name: "mriiq:clinical-copilot.chat.completions",
+          runType: "llm",
+          provider: "openai",
+          model,
+          feature: "clinical-rag-copilot",
+          category: "copilot",
+          openInferenceKind: "LLM",
+          startTimeMs: llmStartMs,
+          endTimeMs: Date.now(),
+          status: "error",
+          error: llmErr instanceof Error ? llmErr.message : "OpenAI request failed",
+          input: { patient_id: patient.id, question: questionMaskResult.maskedText },
+          tags: ["copilot", "ai_assistant", "rag", "openai", "fallback_triggered"],
+        });
       }
     }
 
@@ -432,6 +658,29 @@ INSTRUCTIONS:
       patientId: patient.id,
       guardrailStatus: "passed",
       tokensMaskedCount: totalTokensMasked,
+    });
+
+    recordWyresTrace({
+      id: traceId,
+      traceId,
+      parentRunId: null,
+      name: "mriiq:clinical-copilot.rag_assistant",
+      runType: "agent",
+      provider: "mriiq-rag",
+      model: "clinical-rag-engine",
+      feature: "clinical-rag-copilot",
+      category: "copilot",
+      openInferenceKind: "AGENT",
+      startTimeMs: rootStartMs,
+      endTimeMs: Date.now(),
+      input: { patient_id: patient.id, question: questionMaskResult.maskedText },
+      output: {
+        cited_section: fallback.cited_section,
+        recalled_memories: longTermMemories.length,
+        fallback: true,
+      },
+      tags: ["copilot", "ai_assistant", "rag", "fallback"],
+      metadata: { phi_tokens_masked: totalTokensMasked },
     });
 
     return NextResponse.json({
@@ -454,6 +703,23 @@ INSTRUCTIONS:
     });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "RAG query failed";
+    recordWyresTrace({
+      id: traceId,
+      traceId,
+      parentRunId: null,
+      name: "mriiq:clinical-copilot.rag_assistant",
+      runType: "agent",
+      provider: "mriiq-rag",
+      model: process.env.OPENAI_MODEL || "gpt-5.6-terra",
+      feature: "clinical-rag-copilot",
+      category: "copilot",
+      openInferenceKind: "AGENT",
+      startTimeMs: rootStartMs,
+      endTimeMs: Date.now(),
+      status: "error",
+      error: msg,
+      tags: ["copilot", "ai_assistant", "rag", "error"],
+    });
     return NextResponse.json({ error: msg }, { status: 500 });
   }
 }

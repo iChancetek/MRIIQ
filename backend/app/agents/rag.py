@@ -8,6 +8,7 @@ Uses OpenAI gpt-5.6-terra with deterministic semantic retrieval fallback.
 import os
 import json
 import re
+import time
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 from openai import OpenAI
@@ -16,6 +17,11 @@ from backend.app.models.extraction import RagResponse
 from backend.app.agents.phi_vault import mask_phi, detokenize_phi
 from backend.app.agents.guardrail import validate_rag_query
 from backend.app.agents.audit_logger import log_audit_event
+from backend.app.agents.wyres_telemetry import (
+    create_trace_id,
+    emit_wyres_trace,
+    wyres_trace_context,
+)
 
 _DATA_DIR = Path(__file__).resolve().parents[3] / "data"
 _MEMORY_FILE = _DATA_DIR / "patient_memories.json"
@@ -117,17 +123,33 @@ def save_long_term_memories(patient_id: str, memories: List[str]) -> None:
 
 def add_patient_memory(patient_id: str, new_memory: str) -> List[str]:
     """Append a new clinical memory to the patient's long-term store."""
+    start_ts = time.time()
     pid = normalize_id(patient_id)
     current = load_long_term_memories(pid)
     cleaned = new_memory.strip()
     if cleaned and cleaned not in current:
         current.append(cleaned)
         save_long_term_memories(pid, current)
+    emit_wyres_trace(
+        name="mriiq:memory-bank.add",
+        run_type="tool",
+        provider="mriiq-memory",
+        model="dual-memory-store",
+        feature="patient-long-term-memory",
+        category="tool",
+        openinference_kind="TOOL",
+        start_time=start_ts,
+        end_time=time.time(),
+        input_data={"patient_id": pid, "memory_length": len(cleaned)},
+        output_data={"total_memories": len(current)},
+        tags=["dual_memory", "ai_assistant"],
+    )
     return current
 
 
 def purge_patient_memories(patient_id: str) -> bool:
     """Purge persistent clinical memories for a patient pursuant to GDPR Article 17 (Right to Erasure)."""
+    start_ts = time.time()
     pid = normalize_id(patient_id)
     if _MEMORY_FILE.exists():
         try:
@@ -142,6 +164,20 @@ def purge_patient_memories(patient_id: str) -> bool:
         patient_id=pid,
         guardrail_status="passed",
         violation_reason="GDPR Article 17 Right to Erasure executed",
+    )
+    emit_wyres_trace(
+        name="mriiq:memory-bank.purge",
+        run_type="tool",
+        provider="mriiq-memory",
+        model="dual-memory-store",
+        feature="patient-long-term-memory",
+        category="tool",
+        openinference_kind="TOOL",
+        start_time=start_ts,
+        end_time=time.time(),
+        input_data={"patient_id": pid, "action": "gdpr_article_17_purge"},
+        output_data={"success": True, "gdpr_article_17": True},
+        tags=["dual_memory", "gdpr_art_17", "ai_assistant"],
     )
     return True
 
@@ -292,110 +328,219 @@ def query_clinical_rag(
     3. Audit Logging (HIPAA § 164.312(b) & GDPR Art. 30).
     4. Dual Memory (Short-Term Conversational & Long-Term Clinical Memory Bank).
     """
-    detected_pid = detect_patient_in_text(question)
-    raw_pid = detected_pid or patient_id or ""
+    root_start = time.time()
+    agent_run_id = create_trace_id()
+    with wyres_trace_context(parent_run_id=agent_run_id) as (trace_id, _):
+        detected_pid = detect_patient_in_text(question)
+        raw_pid = detected_pid or patient_id or ""
 
-    if not raw_pid:
-        log_audit_event(
-            event_type="GUARDRAIL_BLOCK",
-            patient_id="UNKNOWN",
-            guardrail_status="blocked",
-            violation_reason="No patient ID provided or detected",
-        )
-        return RagResponse(
-            patient_id="",
-            patient_name="",
-            question=question,
-            answer="Hello! I am your MRIIQ Clinical Assistant, and I am delighted to assist you. To review clinical documentation or prior authorization guidelines, please select or mention one of our 3 authorized patient records: Alex Morgan (P001), Jordan Lee (P002), or Casey Kim (P003). Which patient would you like to review?",
-            cited_section="Assistant Guidance",
-            evidence=[],
-            recalled_long_term_memories=[],
-            short_term_turns_count=len(short_term_history or []),
-            model_used="guardrail-gatekeeper",
-            phi_masked=False,
-            guardrail_status="passed",
-        )
+        if not raw_pid:
+            log_audit_event(
+                event_type="GUARDRAIL_BLOCK",
+                patient_id="UNKNOWN",
+                guardrail_status="blocked",
+                violation_reason="No patient ID provided or detected",
+            )
+            emit_wyres_trace(
+                run_id=agent_run_id,
+                trace_id=trace_id,
+                parent_run_id=None,
+                name="mriiq:clinical-copilot.rag_assistant",
+                run_type="agent",
+                provider="mriiq-guardrail",
+                model="guardrail-gatekeeper",
+                feature="clinical-rag-copilot",
+                category="copilot",
+                openinference_kind="AGENT",
+                start_time=root_start,
+                end_time=time.time(),
+                input_data={"question": question},
+                output_data={"cited_section": "Assistant Guidance", "guardrail_status": "passed"},
+                tags=["copilot", "ai_assistant", "rag", "guardrail"],
+            )
+            return RagResponse(
+                patient_id="",
+                patient_name="",
+                question=question,
+                answer="Hello! I am your MRIIQ Clinical Assistant, and I am delighted to assist you. To review clinical documentation or prior authorization guidelines, please select or mention one of our 3 authorized patient records: Alex Morgan (P001), Jordan Lee (P002), or Casey Kim (P003). Which patient would you like to review?",
+                cited_section="Assistant Guidance",
+                evidence=[],
+                recalled_long_term_memories=[],
+                short_term_turns_count=len(short_term_history or []),
+                model_used="guardrail-gatekeeper",
+                phi_masked=False,
+                guardrail_status="passed",
+            )
 
-    pid = normalize_id(raw_pid)
+        pid = normalize_id(raw_pid)
 
-    # ── 1. GUARDRAIL VALIDATION ──
-    is_allowed, reason, violation_type, citation = validate_rag_query(pid, question)
-    if not is_allowed:
-        log_audit_event(
-            event_type="GUARDRAIL_BLOCK",
-            patient_id=pid,
-            guardrail_status="blocked",
-            violation_reason=reason,
-        )
-        return RagResponse(
-            patient_id=pid,
-            patient_name="",
-            question=question,
-            answer=f"🛡️ SECURITY & SCOPE GUARDRAIL INTERVENTION:\n\n{reason}\n\n• Regulatory Standard: {citation}\n• System Action: Query blocked at API perimeter to prevent unauthorized data access.",
-            cited_section="Security Guardrail",
-            evidence=[citation or "Security Guardrail Enforcement"],
-            recalled_long_term_memories=[],
-            short_term_turns_count=len(short_term_history or []),
-            model_used="security-guardrail",
-            phi_masked=False,
-            guardrail_status="blocked",
-        )
-
-    name = PATIENT_NAMES.get(pid, f"Patient {pid}")
-    doc_text = load_soap_doc(pid)
-    
-    # Retrieve persistent long-term memories
-    persistent_memories = load_long_term_memories(pid)
-    if custom_memories:
-        for m in custom_memories:
-            if m and m not in persistent_memories:
-                persistent_memories.append(m)
-
-    history = short_term_history or []
-    turns_count = len(history)
-
-    # When someone asks to display the SOAP Notes for a particular patient, return the entire SOAP Note
-    if is_full_soap_query(question):
-        log_audit_event(
-            event_type="RAG_QUERY",
-            patient_id=pid,
-            guardrail_status="passed",
-            tokens_masked_count=0,
-        )
-        return RagResponse(
-            patient_id=pid,
-            patient_name=name,
-            question=question,
-            answer=doc_text,
-            cited_section="Entire SOAP Note",
-            evidence=[f"Full Physician Clinical Documentation (SOAP Format) for {name} ({pid})"],
-            recalled_long_term_memories=persistent_memories,
-            short_term_turns_count=turns_count,
-            model_used="clinical-soap-full-record",
-            phi_masked=True,
-            guardrail_status="passed",
+        # ── 1. GUARDRAIL VALIDATION ──
+        guardrail_start = time.time()
+        is_allowed, reason, violation_type, citation = validate_rag_query(pid, question)
+        emit_wyres_trace(
+            trace_id=trace_id,
+            parent_run_id=agent_run_id,
+            name="mriiq:security-guardrail.validate",
+            run_type="tool",
+            provider="mriiq-guardrail",
+            model="security-guardrail",
+            feature="clinical-scope-guardrail",
+            category="guardrail",
+            openinference_kind="GUARDRAIL",
+            start_time=guardrail_start,
+            end_time=time.time(),
+            input_data={"patient_id": pid, "question": question},
+            output_data={
+                "allowed": is_allowed,
+                "violation_type": violation_type,
+                "policy_citation": citation,
+            },
+            tags=["guardrail", "security", "passed" if is_allowed else "blocked"],
         )
 
-    # ── 2. PHI/PII MASKING VAULT (HIPAA Safe Harbor) ──
-    masked_doc, doc_tokens, count_doc = mask_phi(doc_text)
-    masked_q, q_tokens, count_q = mask_phi(question)
-    combined_tokens = {**doc_tokens, **q_tokens}
-    total_masked = count_doc + count_q
+        if not is_allowed:
+            log_audit_event(
+                event_type="GUARDRAIL_BLOCK",
+                patient_id=pid,
+                guardrail_status="blocked",
+                violation_reason=reason,
+            )
+            emit_wyres_trace(
+                run_id=agent_run_id,
+                trace_id=trace_id,
+                parent_run_id=None,
+                name="mriiq:clinical-copilot.rag_assistant",
+                run_type="agent",
+                provider="mriiq-guardrail",
+                model="security-guardrail",
+                feature="clinical-rag-copilot",
+                category="guardrail",
+                openinference_kind="AGENT",
+                start_time=root_start,
+                end_time=time.time(),
+                input_data={"patient_id": pid, "question": question},
+                output_data={
+                    "guardrail_status": "blocked",
+                    "violation_type": violation_type,
+                    "policy_citation": citation,
+                },
+                tags=["copilot", "ai_assistant", "rag", "guardrail", "blocked"],
+            )
+            return RagResponse(
+                patient_id=pid,
+                patient_name="",
+                question=question,
+                answer=f"🛡️ SECURITY & SCOPE GUARDRAIL INTERVENTION:\n\n{reason}\n\n• Regulatory Standard: {citation}\n• System Action: Query blocked at API perimeter to prevent unauthorized data access.",
+                cited_section="Security Guardrail",
+                evidence=[citation or "Security Guardrail Enforcement"],
+                recalled_long_term_memories=[],
+                short_term_turns_count=len(short_term_history or []),
+                model_used="security-guardrail",
+                phi_masked=False,
+                guardrail_status="blocked",
+            )
 
-    if OPENAI_API_KEY:
-        try:
-            client = OpenAI(api_key=OPENAI_API_KEY)
-            
-            # Mask memories for prompt
-            masked_memories = []
-            for mem in persistent_memories:
-                m_txt, m_tok, _ = mask_phi(mem)
-                combined_tokens.update(m_tok)
-                masked_memories.append(m_txt)
+        name = PATIENT_NAMES.get(pid, f"Patient {pid}")
+        retrieval_start = time.time()
+        doc_text = load_soap_doc(pid)
 
-            memory_block = "\n".join(f"- {m}" for m in masked_memories) if masked_memories else "None on record."
+        # Retrieve persistent long-term memories
+        persistent_memories = load_long_term_memories(pid)
+        if custom_memories:
+            for m in custom_memories:
+                if m and m not in persistent_memories:
+                    persistent_memories.append(m)
 
-            system_prompt = f"""You are an expert clinical documentation and prior authorization auditor answering questions about patient record {pid}.
+        history = short_term_history or []
+        turns_count = len(history)
+
+        emit_wyres_trace(
+            trace_id=trace_id,
+            parent_run_id=agent_run_id,
+            name="mriiq:soap-rag.retrieve",
+            run_type="retriever",
+            provider="mriiq-rag",
+            model="soap-dual-memory-retriever",
+            feature="clinical-soap-rag",
+            category="rag",
+            openinference_kind="RETRIEVER",
+            start_time=retrieval_start,
+            end_time=time.time(),
+            input_data={
+                "patient_id": pid,
+                "question": question,
+                "short_term_turns": turns_count,
+            },
+            output_data={
+                "long_term_memories_recalled": len(persistent_memories),
+                "document_chars": len(doc_text),
+            },
+            tags=["rag", "retriever", "dual_memory", "soap"],
+        )
+
+        # When someone asks to display the SOAP Notes for a particular patient, return the entire SOAP Note
+        if is_full_soap_query(question):
+            log_audit_event(
+                event_type="RAG_QUERY",
+                patient_id=pid,
+                guardrail_status="passed",
+                tokens_masked_count=0,
+            )
+            emit_wyres_trace(
+                run_id=agent_run_id,
+                trace_id=trace_id,
+                parent_run_id=None,
+                name="mriiq:clinical-copilot.rag_assistant",
+                run_type="agent",
+                provider="mriiq-rag",
+                model="clinical-soap-full-record",
+                feature="clinical-rag-copilot",
+                category="copilot",
+                openinference_kind="AGENT",
+                start_time=root_start,
+                end_time=time.time(),
+                input_data={"patient_id": pid, "question": question},
+                output_data={
+                    "cited_section": "Entire SOAP Note",
+                    "recalled_memories": len(persistent_memories),
+                },
+                tags=["copilot", "ai_assistant", "rag", "full_soap"],
+            )
+            return RagResponse(
+                patient_id=pid,
+                patient_name=name,
+                question=question,
+                answer=doc_text,
+                cited_section="Entire SOAP Note",
+                evidence=[f"Full Physician Clinical Documentation (SOAP Format) for {name} ({pid})"],
+                recalled_long_term_memories=persistent_memories,
+                short_term_turns_count=turns_count,
+                model_used="clinical-soap-full-record",
+                phi_masked=True,
+                guardrail_status="passed",
+            )
+
+        # ── 2. PHI/PII MASKING VAULT (HIPAA Safe Harbor) ──
+        masked_doc, doc_tokens, count_doc = mask_phi(doc_text)
+        masked_q, q_tokens, count_q = mask_phi(question)
+        combined_tokens = {**doc_tokens, **q_tokens}
+        total_masked = count_doc + count_q
+
+        if OPENAI_API_KEY:
+            llm_start = time.time()
+            try:
+                client = OpenAI(api_key=OPENAI_API_KEY)
+
+                # Mask memories for prompt
+                masked_memories = []
+                for mem in persistent_memories:
+                    m_txt, m_tok, _ = mask_phi(mem)
+                    combined_tokens.update(m_tok)
+                    masked_memories.append(m_txt)
+
+                memory_block = "\n".join(f"- {m}" for m in masked_memories) if masked_memories else "None on record."
+
+                system_prompt = f"""You are an expert clinical documentation and prior authorization auditor answering questions about patient record {pid}.
 All Protected Health Information has been de-identified according to HIPAA Safe Harbor standards (§ 164.514(b)).
 
 TONE & DEMEANOR:
@@ -419,86 +564,187 @@ INSTRUCTIONS:
 4. Maintain conversational continuity by referencing previous context from short-term memory when relevant.
 5. If the user asks to display, view, show, or output the SOAP Notes (or full / entire SOAP note) for a patient, display the COMPLETE and ENTIRE clinical SOAP documentation with all sections ([Subjective], [Objective], [Assessment], [Plan]) verbatim and fully detailed.
 """
-            messages = [{"role": "system", "content": system_prompt}]
+                messages = [{"role": "system", "content": system_prompt}]
 
-            # Add short-term conversational memory turns (limited to last 8 turns, masked)
-            for turn in history[-8:]:
-                role = turn.get("role", "user")
-                content = turn.get("content", "")
-                if role in ("user", "assistant") and content:
-                    t_masked, t_tok, _ = mask_phi(content)
-                    combined_tokens.update(t_tok)
-                    messages.append({"role": role, "content": t_masked})
+                # Add short-term conversational memory turns (limited to last 8 turns, masked)
+                for turn in history[-8:]:
+                    role = turn.get("role", "user")
+                    content = turn.get("content", "")
+                    if role in ("user", "assistant") and content:
+                        t_masked, t_tok, _ = mask_phi(content)
+                        combined_tokens.update(t_tok)
+                        messages.append({"role": role, "content": t_masked})
 
-            # Add current user question (masked)
-            messages.append({"role": "user", "content": masked_q})
+                # Add current user question (masked)
+                messages.append({"role": "user", "content": masked_q})
 
-            response = client.chat.completions.create(
-                model=OPENAI_MODEL,
-                messages=messages,
-                temperature=0.1,
-                max_completion_tokens=1500,
-            )
-            raw_answer_text = response.choices[0].message.content.strip()
+                response = client.chat.completions.create(
+                    model=OPENAI_MODEL,
+                    messages=messages,
+                    temperature=0.1,
+                    max_completion_tokens=1500,
+                )
+                llm_end = time.time()
+                raw_answer_text = (response.choices[0].message.content or "").strip()
 
-            # ── 3. EGRESS DETOKENIZATION ──
-            answer_text = detokenize_phi(raw_answer_text, combined_tokens)
+                usage = getattr(response, "usage", None)
+                p_tok = getattr(usage, "prompt_tokens", 0) or 0
+                c_tok = getattr(usage, "completion_tokens", 0) or 0
+                t_tok = getattr(usage, "total_tokens", p_tok + c_tok) or 0
 
-            cited = "SOAP Record"
-            if "[Subjective]" in answer_text or "subjective" in question.lower():
-                cited = "Subjective"
-            elif "[Objective]" in answer_text or any(k in question.lower() for k in ("objective", "slr", "exam", "vital", "physio")):
-                cited = "Objective"
-            elif "[Assessment]" in answer_text or any(k in question.lower() for k in ("assessment", "diagnos", "criteria", "recommendation")):
-                cited = "Assessment"
-            elif "[Plan]" in answer_text or any(k in question.lower() for k in ("plan", "cpt", "order", "medication", "procedure")):
-                cited = "Plan"
-            elif "[Long-Term Memory]" in answer_text or any(k in question.lower() for k in ("memory", "recall", "past")):
-                cited = "Long-Term Memory"
+                # ── 3. EGRESS DETOKENIZATION ──
+                answer_text = detokenize_phi(raw_answer_text, combined_tokens)
 
-            log_audit_event(
-                event_type="RAG_QUERY",
-                patient_id=pid,
-                guardrail_status="passed",
-                tokens_masked_count=total_masked,
-            )
+                cited = "SOAP Record"
+                if "[Subjective]" in answer_text or "subjective" in question.lower():
+                    cited = "Subjective"
+                elif "[Objective]" in answer_text or any(k in question.lower() for k in ("objective", "slr", "exam", "vital", "physio")):
+                    cited = "Objective"
+                elif "[Assessment]" in answer_text or any(k in question.lower() for k in ("assessment", "diagnos", "criteria", "recommendation")):
+                    cited = "Assessment"
+                elif "[Plan]" in answer_text or any(k in question.lower() for k in ("plan", "cpt", "order", "medication", "procedure")):
+                    cited = "Plan"
+                elif "[Long-Term Memory]" in answer_text or any(k in question.lower() for k in ("memory", "recall", "past")):
+                    cited = "Long-Term Memory"
 
-            return RagResponse(
-                patient_id=pid,
-                patient_name=name,
-                question=question,
-                answer=answer_text,
-                cited_section=cited,
-                evidence=persistent_memories[:3],
-                recalled_long_term_memories=persistent_memories,
-                short_term_turns_count=turns_count,
-                model_used=OPENAI_MODEL,
-                phi_masked=True,
-                guardrail_status="passed",
-            )
-        except Exception:
-            pass
+                log_audit_event(
+                    event_type="RAG_QUERY",
+                    patient_id=pid,
+                    guardrail_status="passed",
+                    tokens_masked_count=total_masked,
+                )
 
-    # Deterministic fallback with memory integration
-    fallback = deterministic_rag_fallback(pid, doc_text, question, history, persistent_memories)
+                emit_wyres_trace(
+                    trace_id=trace_id,
+                    parent_run_id=agent_run_id,
+                    name="mriiq:clinical-copilot.chat.completions",
+                    run_type="llm",
+                    provider="openai",
+                    model=OPENAI_MODEL,
+                    feature="clinical-rag-copilot",
+                    category="copilot",
+                    openinference_kind="LLM",
+                    start_time=llm_start,
+                    end_time=llm_end,
+                    prompt_tokens=p_tok,
+                    completion_tokens=c_tok,
+                    total_tokens=t_tok,
+                    input_data={
+                        "patient_id": pid,
+                        "question": masked_q,
+                        "short_term_turns": turns_count,
+                    },
+                    output_data={
+                        "cited_section": cited,
+                        "content": raw_answer_text[:1200],
+                        "phi_tokens_masked": total_masked,
+                    },
+                    tags=["copilot", "ai_assistant", "rag", "openai", "hipaa_safe_harbor"],
+                    metadata={"phi_tokens_masked": total_masked},
+                )
 
-    log_audit_event(
-        event_type="RAG_QUERY",
-        patient_id=pid,
-        guardrail_status="passed",
-        tokens_masked_count=total_masked,
-    )
+                emit_wyres_trace(
+                    run_id=agent_run_id,
+                    trace_id=trace_id,
+                    parent_run_id=None,
+                    name="mriiq:clinical-copilot.rag_assistant",
+                    run_type="agent",
+                    provider="openai",
+                    model=OPENAI_MODEL,
+                    feature="clinical-rag-copilot",
+                    category="copilot",
+                    openinference_kind="AGENT",
+                    start_time=root_start,
+                    end_time=time.time(),
+                    prompt_tokens=p_tok,
+                    completion_tokens=c_tok,
+                    total_tokens=t_tok,
+                    input_data={"patient_id": pid, "question": masked_q},
+                    output_data={
+                        "cited_section": cited,
+                        "recalled_memories": len(persistent_memories),
+                        "guardrail_status": "passed",
+                        "phi_masked": True,
+                    },
+                    tags=["copilot", "ai_assistant", "agentic_agent", "rag", "openai"],
+                    metadata={"phi_tokens_masked": total_masked},
+                )
 
-    return RagResponse(
-        patient_id=pid,
-        patient_name=name,
-        question=question,
-        answer=fallback["answer"],
-        cited_section=fallback.get("cited_section", "SOAP Record"),
-        evidence=fallback.get("evidence", []),
-        recalled_long_term_memories=persistent_memories,
-        short_term_turns_count=turns_count,
-        model_used="clinical-rag-python-engine",
-        phi_masked=True,
-        guardrail_status="passed",
-    )
+                return RagResponse(
+                    patient_id=pid,
+                    patient_name=name,
+                    question=question,
+                    answer=answer_text,
+                    cited_section=cited,
+                    evidence=persistent_memories[:3],
+                    recalled_long_term_memories=persistent_memories,
+                    short_term_turns_count=turns_count,
+                    model_used=OPENAI_MODEL,
+                    phi_masked=True,
+                    guardrail_status="passed",
+                )
+            except Exception as llm_exc:
+                emit_wyres_trace(
+                    trace_id=trace_id,
+                    parent_run_id=agent_run_id,
+                    name="mriiq:clinical-copilot.chat.completions",
+                    run_type="llm",
+                    provider="openai",
+                    model=OPENAI_MODEL,
+                    feature="clinical-rag-copilot",
+                    category="copilot",
+                    openinference_kind="LLM",
+                    start_time=llm_start,
+                    end_time=time.time(),
+                    status="error",
+                    error=str(llm_exc),
+                    input_data={"patient_id": pid, "question": masked_q},
+                    tags=["copilot", "ai_assistant", "rag", "openai", "fallback_triggered"],
+                )
+
+        # Deterministic fallback with memory integration
+        fallback = deterministic_rag_fallback(pid, doc_text, question, history, persistent_memories)
+
+        log_audit_event(
+            event_type="RAG_QUERY",
+            patient_id=pid,
+            guardrail_status="passed",
+            tokens_masked_count=total_masked,
+        )
+
+        emit_wyres_trace(
+            run_id=agent_run_id,
+            trace_id=trace_id,
+            parent_run_id=None,
+            name="mriiq:clinical-copilot.rag_assistant",
+            run_type="agent",
+            provider="mriiq-rag",
+            model="clinical-rag-python-engine",
+            feature="clinical-rag-copilot",
+            category="copilot",
+            openinference_kind="AGENT",
+            start_time=root_start,
+            end_time=time.time(),
+            input_data={"patient_id": pid, "question": masked_q},
+            output_data={
+                "cited_section": fallback.get("cited_section", "SOAP Record"),
+                "recalled_memories": len(persistent_memories),
+                "fallback": True,
+            },
+            tags=["copilot", "ai_assistant", "rag", "fallback"],
+            metadata={"phi_tokens_masked": total_masked},
+        )
+
+        return RagResponse(
+            patient_id=pid,
+            patient_name=name,
+            question=question,
+            answer=fallback["answer"],
+            cited_section=fallback.get("cited_section", "SOAP Record"),
+            evidence=fallback.get("evidence", []),
+            recalled_long_term_memories=persistent_memories,
+            short_term_turns_count=turns_count,
+            model_used="clinical-rag-python-engine",
+            phi_masked=True,
+            guardrail_status="passed",
+        )

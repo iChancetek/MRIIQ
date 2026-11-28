@@ -55,5 +55,33 @@ env:
     availability:
       - BUILD
       - RUNTIME
+  - variable: WYRES_TRACING
+    value: "true"
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: WYRES_PROJECT
+    value: "mriiq-fit"
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: WYRES_ENVIRONMENT
+    value: "production"
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: WYRES_ENDPOINT
+    value: "https://wyres.us/v1/traces"
+    availability:
+      - BUILD
+      - RUNTIME
+  # To bind WYRES_API_KEY in Firebase App Hosting production, create the secret first:
+  #   firebase apphosting:secrets:set WYRES_API_KEY --project quantiq221
+  #   firebase apphosting:secrets:grantaccess WYRES_API_KEY --backend mriiq --project quantiq221
+  # Then uncomment:
+  # - variable: WYRES_API_KEY
+  #   secret: WYRES_API_KEY
+  #   availability:
+  #     - RUNTIME
 
 
